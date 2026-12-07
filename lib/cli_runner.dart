@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:args/args.dart';
 import 'package:qr/qr.dart';
 
+import 'request_limits.dart';
 import 'server_service.dart';
 
 /// CLIモードでサーバーを起動するためのランナー
@@ -48,6 +49,12 @@ class CliRunner {
           help: 'Path to a CSS file customizing the Web UI (served as '
               '/theme.css). Omit for the default look.')
       // #308
+      ..addOption('max-connections',
+          help: 'Maximum simultaneous connections (0 = unlimited)',
+          defaultsTo: '$kDefaultMaxConnections')
+      ..addOption('max-connections-per-ip',
+          help: 'Maximum simultaneous connections per IP (0 = unlimited)',
+          defaultsTo: '$kDefaultMaxConnectionsPerIp')
       ..addFlag('mdns',
           help: 'Announce this server on the LAN via mDNS/DNS-SD '
               '(service _localnode._tcp). Disabled by default.',
@@ -139,6 +146,19 @@ class CliRunner {
     stdout.writeln('');
     stdout.writeln('LocalNode CLI Server');
     stdout.writeln('=' * 40);
+
+    int limitOpt(String name, int def) {
+      final v = int.tryParse(results[name] as String? ?? '');
+      if (v == null || v < 0) {
+        stderr.writeln('Error: --$name must be a non-negative integer (0 = unlimited).');
+        exit(64);
+      }
+      return v;
+    }
+    _serverService.maxConnections =
+        limitOpt('max-connections', kDefaultMaxConnections);
+    _serverService.maxConnectionsPerIp =
+        limitOpt('max-connections-per-ip', kDefaultMaxConnectionsPerIp);
 
     try {
       // サーバーを起動

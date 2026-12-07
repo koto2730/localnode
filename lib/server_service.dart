@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -22,6 +23,7 @@ import 'package:shelf_static/shelf_static.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'mdns_announcer.dart';
+import 'request_limits.dart';
 
 /// 動作モード
 enum OperationMode { normal, downloadOnly }
@@ -143,10 +145,20 @@ class ServerService {
   int get clipboardLastModified => _clipboardLastModified;
 
   // ブルートフォース保護用
-  final Map<String, int> _failedAttempts = {};
-  final Map<String, DateTime> _lockoutUntil = {};
   static const int _maxFailedAttempts = 3;
   static const Duration _lockoutDuration = Duration(minutes: 10);
+  // v1.13.5: 失敗記録は時間失効・件数上限付き（IP を変え続ける攻撃でのメモリ増大対策）
+  final AuthAttemptTracker _authAttempts = AuthAttemptTracker(
+      maxFailedAttempts: _maxFailedAttempts, lockoutDuration: _lockoutDuration);
+  Timer? _housekeepingTimer;
+  ServerSocket? _listenSocket;
+
+  /// v1.13.5: 同時接続数の上限（0 = 無制限）。サーバ起動前に設定する。
+  int maxConnections = kDefaultMaxConnections;
+  int maxConnectionsPerIp = kDefaultMaxConnectionsPerIp;
+
+  // 未認証で到達でき小さな JSON しか受け取らない POST のボディ上限対象
+  static const Set<String> _unauthBodyLimitedPaths = {'api/auth'};
 
   final _router = Router();
 
@@ -480,9 +492,8 @@ class ServerService {
     final clientIp = _getClientIp(request);
 
     // ロックアウト中かチェック
-    final lockout = _lockoutUntil[clientIp];
-    if (lockout != null && DateTime.now().isBefore(lockout)) {
-      final remaining = lockout.difference(DateTime.now()).inSeconds;
+    final remaining = _authAttempts.lockedRemainingSeconds(clientIp);
+    if (remaining != null) {
       return Response.forbidden(
           json.encode({
             'error': 'Too many failed attempts. Try again in $remaining seconds.'
@@ -498,8 +509,7 @@ class ServerService {
       // #260: 定数時間比較でタイミング攻撃を防ぐ
       if (_pin != null && _constantTimeEquals(submittedPin, _pin!)) {
         // 認証成功: 失敗カウントをリセット
-        _failedAttempts.remove(clientIp);
-        _lockoutUntil.remove(clientIp);
+        _authAttempts.recordSuccess(clientIp);
 
         final token = _issueSession();
 
@@ -511,14 +521,10 @@ class ServerService {
         });
       } else {
         // 認証失敗: 失敗カウントを増加
-        final attempts = (_failedAttempts[clientIp] ?? 0) + 1;
-        _failedAttempts[clientIp] = attempts;
+        final locked = _authAttempts.recordFailure(clientIp);
+        _log('Auth failed from $clientIp.');
 
-        _log('Auth failed from $clientIp. Attempt $attempts of $_maxFailedAttempts');
-
-        if (attempts >= _maxFailedAttempts) {
-          _lockoutUntil[clientIp] = DateTime.now().add(_lockoutDuration);
-          _failedAttempts.remove(clientIp);
+        if (locked) {
           _log('IP $clientIp locked out for ${_lockoutDuration.inMinutes} minutes');
           return Response.forbidden(
               json.encode({
@@ -2194,8 +2200,7 @@ class ServerService {
         _pin = null;
     }
     _sessions.clear();
-    _failedAttempts.clear();
-    _lockoutUntil.clear();
+    _authAttempts.clear();
     _startedAt = DateTime.now().millisecondsSinceEpoch;
 
     try {
@@ -2217,6 +2222,7 @@ class ServerService {
           createStaticHandler(_webRootDir!.path, defaultDocument: 'index.html');
 
       final apiHandler = const Pipeline()
+          .addMiddleware(requestBodyLimitMiddleware(_unauthBodyLimitedPaths))
           .addMiddleware(_hostGuardMiddleware) // #258
           .addMiddleware(_federationLoopGuard)
           .addMiddleware(_authMiddleware)
@@ -2234,9 +2240,9 @@ class ServerService {
         final secCtx = SecurityContext()
           ..useCertificateChain(httpsCertPath!)
           ..usePrivateKey(httpsKeyPath!);
-        _server = await _serveDualStack(handler, port, securityContext: secCtx);
+        _server = await _serveLimited(handler, port, securityContext: secCtx);
       } else {
-        _server = await _serveDualStack(handler, port);
+        _server = await _serveLimited(handler, port);
       }
       await _startMdns(); // #308
     } catch (e) {
@@ -2281,8 +2287,7 @@ class ServerService {
         _pin = null;
     }
     _sessions.clear();
-    _failedAttempts.clear();
-    _lockoutUntil.clear();
+    _authAttempts.clear();
     _startedAt = DateTime.now().millisecondsSinceEpoch;
     _log('Server starting (auth: ${_authMode.name}).');
 
@@ -2307,6 +2312,7 @@ class ServerService {
           createStaticHandler(_webRootDir!.path, defaultDocument: 'index.html');
 
       final apiHandler = const Pipeline()
+          .addMiddleware(requestBodyLimitMiddleware(_unauthBodyLimitedPaths))
           .addMiddleware(_hostGuardMiddleware) // #258
           .addMiddleware(_federationLoopGuard)
           .addMiddleware(_authMiddleware)
@@ -2321,10 +2327,10 @@ class ServerService {
         final secCtx = SecurityContext()
           ..useCertificateChain(httpsCertPath!)
           ..usePrivateKey(httpsKeyPath!);
-        _server = await _serveDualStack(handler, port, securityContext: secCtx);
+        _server = await _serveLimited(handler, port, securityContext: secCtx);
         _log('Serving at https://$_ipAddress:${_server!.port}');
       } else {
-        _server = await _serveDualStack(handler, port);
+        _server = await _serveLimited(handler, port);
         _log('Serving at http://$_ipAddress:${_server!.port}');
       }
       await _startMdns(); // #308
@@ -2337,8 +2343,13 @@ class ServerService {
 
   Future<void> stopServer() async {
     await _stopMdns(); // #308
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = null;
     await _server?.close(force: true);
     _server = null;
+    // listenOn() で渡したソケットは HttpServer.close() では閉じられない
+    await _listenSocket?.close();
+    _listenSocket = null;
     _httpsCertPath = null;
     _httpsKeyPath = null;
     _httpsHostname = null;
@@ -2350,8 +2361,7 @@ class ServerService {
     _port = null;
     _pin = null;
     _sessions.clear();
-    _failedAttempts.clear();
-    _lockoutUntil.clear();
+    _authAttempts.clear();
     _clipboardItems.clear();
     _clipboardLastModified = 0;
     // #242: 自分用 deploy dir を後片付け。残っても次回起動の reap で拾える。
@@ -2616,17 +2626,33 @@ class ServerService {
 
   // #277: IPv6 対応。anyIPv6 は Dart 既定の v6Only=false でデュアルスタック
   // （v4-mapped で IPv4 も受ける）。IPv6 が無効な環境では anyIPv4 にフォールバック。
-  Future<HttpServer> _serveDualStack(Handler handler, int port,
+  // v1.13.5: 同時接続数の上限付きで待ち受ける（HTTPS は上限判定後に TLS 昇格）。
+  Future<HttpServer> _serveLimited(Handler handler, int port,
       {SecurityContext? securityContext}) async {
+    Future<ConnectionLimitedServerSocket> bindTo(InternetAddress a) =>
+        ConnectionLimitedServerSocket.bind(a, port,
+            maxConnections: maxConnections,
+            maxConnectionsPerIp: maxConnectionsPerIp,
+            securityContext: securityContext,
+            onReject: (ip) => _log('Connection limit reached; dropped $ip'));
+    ConnectionLimitedServerSocket sock;
     try {
-      return await shelf_io.serve(handler, InternetAddress.anyIPv6, port,
-          securityContext: securityContext);
+      sock = await bindTo(InternetAddress.anyIPv6);
     } on SocketException catch (e) {
       _log('IPv6 bind unavailable ($e); falling back to IPv4-only');
-      return await shelf_io.serve(handler, InternetAddress.anyIPv4, port,
-          securityContext: securityContext);
+      sock = await bindTo(InternetAddress.anyIPv4);
     }
+    _listenSocket = sock;
+    final server = HttpServer.listenOn(sock);
+    shelf_io.serveRequests(server, handler);
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _authAttempts.prune();
+      _pruneExpiredSessions();
+    });
+    return server;
   }
+
 
   // SAF ディレクトリを選択するメソッド
   Future<void> selectSafDirectory() async {
