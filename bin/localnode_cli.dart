@@ -27,9 +27,10 @@ import 'package:yaml/yaml.dart';
 
 import 'package:localnode/cert_host_match.dart';
 import 'package:localnode/mdns_announcer.dart';
+import 'package:localnode/request_limits.dart';
 
 // pubspec.yaml の version と一致させる
-const String _appVersion = '1.13.4';
+const String _appVersion = '1.13.5';
 
 // #174 + #220: 予約メンション名。ユーザーが `--mention-action <name>=...` で
 // 登録できない。
@@ -142,6 +143,9 @@ class _LoadedConfig {
   String? maxUploadSize;
   // #290
   int? postActionTimeout;
+  // v1.13.5: 同時接続数の上限
+  int? maxConnections;
+  int? maxConnectionsPerIp;
   // #267
   String? accountsFile;
   // #304: 管理者テーマ（Web UI の見た目を CSS で上書き）
@@ -216,6 +220,8 @@ _LoadedConfig _loadConfig(String path) {
     cfg.pinCharset = _yamlString(server, 'pin-charset');
     cfg.maxUploadSize = _yamlString(server, 'max-upload-size');
     cfg.postActionTimeout = _yamlInt(server, 'post-action-timeout'); // #290
+    cfg.maxConnections = _yamlInt(server, 'max-connections');
+    cfg.maxConnectionsPerIp = _yamlInt(server, 'max-connections-per-ip');
     cfg.accountsFile = _yamlString(server, 'accounts-file');         // #267
     cfg.themeCss = _yamlString(server, 'theme-css');     // #304
     cfg.cacheDir = _yamlString(server, 'cache-dir');     // #287
@@ -462,6 +468,23 @@ Future<void> main(List<String> args) async {
           results['post-action-timeout'] as String? ?? '') ??
       cfg?.postActionTimeout ??
       300;
+  // v1.13.5: 同時接続数の上限（CLI > YAML > 既定）。0 で無制限。
+  int resolveLimit(String name, int? yaml, int def) {
+    final raw = results[name] as String?;
+    if (raw != null) {
+      final v = int.tryParse(raw);
+      if (v == null || v < 0) {
+        stderr.writeln('Error: --$name must be a non-negative integer (0 = unlimited).');
+        exit(64);
+      }
+      return v;
+    }
+    return (yaml != null && yaml >= 0) ? yaml : def;
+  }
+  final maxConnections = resolveLimit(
+      'max-connections', cfg?.maxConnections, kDefaultMaxConnections);
+  final maxConnectionsPerIp = resolveLimit('max-connections-per-ip',
+      cfg?.maxConnectionsPerIp, kDefaultMaxConnectionsPerIp);
   // #267: passkey アカウントファイル（CLI > YAML）
   final accountsFile = results['accounts-file'] as String? ?? cfg?.accountsFile;
 
@@ -735,6 +758,8 @@ Future<void> main(List<String> args) async {
       mentionActions: mentionActions,
       maxDirectUploadBytes: maxDirectUploadBytes, // #262
       postActionTimeoutSeconds: postActionTimeoutSeconds, // #290
+      maxConnections: maxConnections,
+      maxConnectionsPerIp: maxConnectionsPerIp,
       accountsFile: accountsFile, // #267
       extraAllowedHosts: extraAllowedHosts,       // #275
       themeCssPath: themeCssPath, // #304
@@ -975,6 +1000,14 @@ ArgParser _buildParser() {
         help: 'Maximum size for direct file uploads, e.g. 100M, 2G (default: unlimited)',
         valueHelp: 'SIZE')
     // #208: daemon / systemd 連携用 — 生成値をファイルに書き出す
+    ..addOption('max-connections',
+        help: 'Maximum number of simultaneous connections. Excess connections '
+            'are dropped. 0 = unlimited. (default: $kDefaultMaxConnections)',
+        valueHelp: 'N')
+    ..addOption('max-connections-per-ip',
+        help: 'Maximum number of simultaneous connections from one IP address. '
+            '0 = unlimited. (default: $kDefaultMaxConnectionsPerIp)',
+        valueHelp: 'N')
     ..addOption('pin-file',
         help: 'Write the generated PIN to this file on startup',
         valueHelp: 'PATH')
@@ -1750,8 +1783,14 @@ class _CliServer {
   Set<String> _allowedHosts = {};
   // #6: HTTPS 起動時は Secure 属性を付与
   bool _httpsEnabled = false;
-  final Map<String, int> _failedAttempts = {};
-  final Map<String, DateTime> _lockoutUntil = {};
+  // v1.13.5: 失敗記録は時間失効・件数上限付き（IP を変え続ける攻撃でのメモリ増大対策）
+  final AuthAttemptTracker _authAttempts = AuthAttemptTracker(
+      maxFailedAttempts: _maxFailedAttempts, lockoutDuration: _lockoutDuration);
+  Timer? _housekeepingTimer;
+  // v1.13.5: 同時接続数の上限（0 = 無制限）
+  int _maxConnections = kDefaultMaxConnections;
+  int _maxConnectionsPerIp = kDefaultMaxConnectionsPerIp;
+  ServerSocket? _listenSocket;
   String? _uploadToken;
   List<({String pattern, String script})> _postActions = [];
   Map<String, ({String script, String? description})> _mentionActions = {};
@@ -2286,10 +2325,14 @@ class _CliServer {
     int? maxDirectUploadBytes,    // #262
     List<String> extraAllowedHosts = const [],   // #275
     int postActionTimeoutSeconds = 300,          // #290 (0 = 無制限)
+    int maxConnections = kDefaultMaxConnections,          // 0 = 無制限
+    int maxConnectionsPerIp = kDefaultMaxConnectionsPerIp, // 0 = 無制限
     String? accountsFile,                         // #267
     String? themeCssPath,                         // #304
   }) async {
     _themeCssPath = themeCssPath;
+    _maxConnections = maxConnections;
+    _maxConnectionsPerIp = maxConnectionsPerIp;
     _authMode = authMode;
     _downloadOnly = downloadOnly;
     _uploadToken = uploadToken;
@@ -2358,6 +2401,7 @@ class _CliServer {
     final staticHandler =
         createStaticHandler(_webRootDir!.path, defaultDocument: 'index.html');
     final apiHandler = const Pipeline()
+        .addMiddleware(requestBodyLimitMiddleware(_unauthBodyLimitedPaths))
         .addMiddleware(_hostGuardMiddleware)   // #258
         .addMiddleware(_federationLoopGuard)   // #221
         .addMiddleware(_authMiddleware)
@@ -2375,19 +2419,25 @@ class _CliServer {
       final secCtx = SecurityContext()
         ..useCertificateChain(httpsCertPath)
         ..usePrivateKey(httpsKeyPath);
-      _server = await _serveDualStack(handler, port, securityContext: secCtx);
+      _server = await _serveLimited(handler, port, securityContext: secCtx);
       _log('Serving at https://$ipAddress:$port');
     } else {
       _httpsEnabled = false;
-      _server = await _serveDualStack(handler, port);
+      _server = await _serveLimited(handler, port);
       _log('Serving at http://$ipAddress:$port');
     }
   }
 
   Future<void> stop() async {
     _stopHeartbeat();
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = null;
     await _server?.close(force: true);
     _server = null;
+    // listenOn() で渡したソケットは HttpServer.close() では閉じられない
+    await _listenSocket?.close();
+    _listenSocket = null;
+    _authAttempts.clear();
     // #242: 自分用 deploy dir を後片付け。異常終了で残った場合は
     //       次回起動の _reapStaleDeployDirs が拾うので best-effort で OK。
     try {
@@ -3038,11 +3088,10 @@ class _CliServer {
     }
 
     final clientIp = _getClientIp(req);
-    final lockout = _lockoutUntil[clientIp];
-    if (lockout != null && DateTime.now().isBefore(lockout)) {
-      final rem = lockout.difference(DateTime.now()).inSeconds;
+    final lockedSec = _authAttempts.lockedRemainingSeconds(clientIp);
+    if (lockedSec != null) {
       return Response.forbidden(
-        json.encode({'error': 'Locked out. Try again in $rem seconds.'}),
+        json.encode({'error': 'Locked out. Try again in $lockedSec seconds.'}),
         headers: {'Content-Type': 'application/json'},
       );
     }
@@ -3051,20 +3100,14 @@ class _CliServer {
     try {
       final params = json.decode(body) as Map<String, dynamic>;
       if (_pin != null && _constantTimeEquals(params['pin'] as String? ?? '', _pin!)) {
-        _failedAttempts.remove(clientIp);
-        _lockoutUntil.remove(clientIp);
+        _authAttempts.recordSuccess(clientIp);
         final token = _createSession();
         return Response.ok(json.encode({'status': 'success'}), headers: {
           'Content-Type': 'application/json',
           'Set-Cookie': _sessionCookie(token),
         });
       } else {
-        final attempts = (_failedAttempts[clientIp] ?? 0) + 1;
-        _failedAttempts[clientIp] = attempts;
-        if (attempts >= _maxFailedAttempts) {
-          _lockoutUntil[clientIp] =
-              DateTime.now().add(_lockoutDuration);
-          _failedAttempts.remove(clientIp);
+        if (_authAttempts.recordFailure(clientIp)) {
           return Response.forbidden(
             json.encode({'error': 'Locked out for ${_lockoutDuration.inMinutes} minutes.'}),
             headers: {'Content-Type': 'application/json'},
@@ -3131,17 +3174,42 @@ class _CliServer {
 
   // #277: IPv6 対応。anyIPv6 は Dart 既定の v6Only=false でデュアルスタック
   // （v4-mapped で IPv4 も受ける）。IPv6 が無効な環境では anyIPv4 にフォールバック。
-  Future<HttpServer> _serveDualStack(Handler handler, int port,
+  // 認証系など、未認証で到達でき小さな JSON しか受け取らない POST のボディ上限対象。
+  static const Set<String> _unauthBodyLimitedPaths = {
+    'api/auth',
+    'api/webauthn/challenge',
+    'api/webauthn/verify',
+  };
+
+  // v1.13.5: 同時接続数の上限付きで待ち受ける。HTTPS の場合は上限判定の後で
+  // TLS に昇格させる（ハンドシェイク中の接続も数える）。
+  Future<HttpServer> _serveLimited(Handler handler, int port,
       {SecurityContext? securityContext}) async {
+    ConnectionLimitedServerSocket? sock;
+    Future<ConnectionLimitedServerSocket> bindTo(InternetAddress a) =>
+        ConnectionLimitedServerSocket.bind(a, port,
+            maxConnections: _maxConnections,
+            maxConnectionsPerIp: _maxConnectionsPerIp,
+            securityContext: securityContext,
+            onReject: (ip) => _log('Connection limit reached; dropped $ip'));
     try {
-      return await shelf_io.serve(handler, InternetAddress.anyIPv6, port,
-          securityContext: securityContext);
+      sock = await bindTo(InternetAddress.anyIPv6);
     } on SocketException catch (e) {
       _log('IPv6 bind unavailable ($e); falling back to IPv4-only');
-      return await shelf_io.serve(handler, InternetAddress.anyIPv4, port,
-          securityContext: securityContext);
+      sock = await bindTo(InternetAddress.anyIPv4);
     }
+    _listenSocket = sock;
+    final server = HttpServer.listenOn(sock);
+    shelf_io.serveRequests(server, handler);
+    // 失敗記録・セッションの定期掃除
+    _housekeepingTimer?.cancel();
+    _housekeepingTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _authAttempts.prune();
+      _pruneExpiredSessions();
+    });
+    return server;
   }
+
 
   // clientData.origin が自サーバのものか（ホストが許可集合にある）を確認。
   bool _isAllowedWebauthnOrigin(String origin) {
@@ -3207,10 +3275,9 @@ class _CliServer {
         headers: {'Content-Type': 'application/json'});
 
     final clientIp = _getClientIp(req);
-    final lockout = _lockoutUntil[clientIp];
-    if (lockout != null && DateTime.now().isBefore(lockout)) {
-      final rem = lockout.difference(DateTime.now()).inSeconds;
-      return fail(403, 'Locked out. Try again in $rem seconds.');
+    final lockedSec = _authAttempts.lockedRemainingSeconds(clientIp);
+    if (lockedSec != null) {
+      return fail(403, 'Locked out. Try again in $lockedSec seconds.');
     }
 
     Map<String, dynamic> body;
@@ -3235,12 +3302,7 @@ class _CliServer {
     if (account == null) return fail(401, 'Unknown credential.');
 
     void recordFailure() {
-      final attempts = (_failedAttempts[clientIp] ?? 0) + 1;
-      _failedAttempts[clientIp] = attempts;
-      if (attempts >= _maxFailedAttempts) {
-        _lockoutUntil[clientIp] = DateTime.now().add(_lockoutDuration);
-        _failedAttempts.remove(clientIp);
-      }
+      _authAttempts.recordFailure(clientIp);
     }
 
     try {
@@ -3301,8 +3363,7 @@ class _CliServer {
       }
 
       // 成功: アカウント付きセッションを発行
-      _failedAttempts.remove(clientIp);
-      _lockoutUntil.remove(clientIp);
+      _authAttempts.recordSuccess(clientIp);
       final token = _createSession(account: account.name);
       _log('[passkey] login ok: ${account.name} from $clientIp');
       return Response.ok(
